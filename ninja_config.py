@@ -11,6 +11,7 @@ from typing import List
 import splat.scripts.split as split
 import splat.util.conf as split_info
 from ninja import ninja_syntax
+from tools.postbuild import PATCHES
 
 if sys.platform in ["linux", 'linux2']:
     GAMEFILE_EXTENSION = "."
@@ -186,13 +187,16 @@ elif sys.platform == "win32":
     OBJCOPY           = f"{CROSS}-objcopy.exe"
     OBJDUMP           = f"{CROSS}-objdump.exe"
     CPP               = f"{TOOLS_DIR}/win-build/gcc-win/bin/gcc.exe"
-    CC                = f"{TOOLS_DIR}/win-build/gcc-psx/cc1psx.exe"
-    CC272             = f"{TOOLS_DIR}/win-build/gcc-2.7.2-win/cc1psx.exe"
+    # NOTE: the native Windows cc1psx.exe binaries are a different gcc build
+    # (SN32) with different instruction scheduling - they cannot produce a
+    # byte-perfect match. Use the real Linux gcc binaries through WSL instead.
+    CC                = f"{PYTHON} {TOOLS_DIR}/win-build/wsl_cc1.py {TOOLS_DIR}/gcc-2.8.1-psx/cc1"
+    CC272             = f"{PYTHON} {TOOLS_DIR}/win-build/wsl_cc1.py {TOOLS_DIR}/gcc-2.7.2-cdk/cc1"
     OBJDIFF           = f"{OBJDIFF_DIR}\\objdiff.exe"
     OBJDIFF_GENSCRIPT = f"{OBJDIFF_DIR}\\objdiff_generate.py"
     POSTBUILD         = f"{PYTHON} {TOOLS_DIR}\\postbuild.py"
     DUMPSXISO         = f"{PSXISO_DIR}\\dumpsxiso.exe"
-    ICONV             = f"{TOOLS_DIR}\\win-build\\iconv\\iconv.bat"
+    ICONV             = f"{PYTHON} {TOOLS_DIR}/iconv_sjis_wrapper.py"
 
 # Compilation flags (General)
 INCLUDE_FLAGS   = f"-Iinclude -I {BUILD_DIR} -Iinclude/psyq -Iinclude/decomp"
@@ -208,13 +212,13 @@ if sys.platform == "linux" or sys.platform == "linux2":
     ICONV_FLAGS = f"-f UTF-8 -t SHIFT-JIS $in -o $out"
 elif sys.platform == "win32":
     CPP_FLAGS = f"{CPP_FLAGS} -E"
-    ICONV_FLAGS = f"$in $out"
+    ICONV_FLAGS = f"-f UTF-8 -t CP932 $in -o $out"
 MASPSX_FLAGS  = f"--gnu-as-path {AS} --run-assembler"
 CC_FLAGS      = f"{OPT_FLAGS} -mips1 -mcpu=3000 -w -funsigned-char -fpeephole -ffunction-cse -fpcc-struct-return -fcommon -fverbose-asm -msoft-float -mgas -fgnu-linker -quiet"
 AS_FLAGS      = f"{ENDIAN} {INCLUDE_FLAGS} {OPT_FLAGS} -march=r3000 -mtune=r3000 -no-pad-sections"
 OBJDUMP_FLAGS = f"--disassemble-all --reloc --disassemble-zeroes -Mreg-names=32"
 
-TARGETS_POSTBUILD = ["1ST/BODYPROG.BIN", "1ST/B_KONAMI.BIN", "VIN/STREAM.BIN", "VIN/MAP3_S06.BIN", "VIN/MAP4_S05.BIN", "VIN/MAP5_S01.BIN"]
+COMMON_TARGETS = {'1ST/BODYPROG.BIN': 'bodyprog', 'VIN/STF_ROLL.BIN': 'screens/stf_roll'}
 
 def ninja_setup_list_add_source(target_path: str, source_path: str, ninjaFile, objdiff_file, non_matching_enabled, game_version_idx: int):
     
@@ -287,80 +291,34 @@ def ninja_setup_list_add_source(target_path: str, source_path: str, ninjaFile, o
     # Enables SHIFT-JIS conversion if the file is part from a memcard file (bodyprog)
     # Assign proper DL flag for the executable or the overlays
     # Assign proper compiler version for the `libkpad` compilation
-    if re.search("^src.bodyprog.memcard*", source_path):
-        ninjaFile.build(
-            outputs=f"{target_path}.sjis.i", rule="iconv", inputs=f"{target_path}.i", implicit=f"{target_path}.i"
-        )
-        ninjaFile.build(
-            outputs=f"{target_path}.c.s", rule="cc", inputs=f"{target_path}.sjis.i", implicit=f"{target_path}.sjis.i",
-            variables={
-                "DLFLAG": DL_OVL_FLAGS
-            }
-        )
-    elif re.search("^src.main.*", source_path):
-        ninjaFile.build(
-            outputs=f"{target_path}.c.s", rule="cc", inputs=f"{target_path}.i",
-            variables={
-                "DLFLAG": DL_EXE_FLAGS
-            }
-        )
+    # All C sources pass through UTF-8 -> SHIFT-JIS conversion (matching the Makefile).
+    ninjaFile.build(
+        outputs=f"{target_path}.sjis.i", rule="iconv", inputs=f"{target_path}.i", implicit=f"{target_path}.i"
+    )
+    if re.search("^src.main.*", source_path):
+        cc_rule = "cc"
+        cc_dlflag = DL_EXE_FLAGS
     elif re.search("^src.bodyprog.libkpad.*", source_path):
-        ninjaFile.build(
-            outputs=f"{target_path}.c.s", rule="cc272", inputs=f"{target_path}.i",
-            variables={
-                "DLFLAG": DL_EXE_FLAGS
-            }
-        )
+        cc_rule = "cc272"
+        cc_dlflag = DL_EXE_FLAGS
     else:
-        ninjaFile.build(
-            outputs=f"{target_path}.c.s", rule="cc", inputs=f"{target_path}.i",
-            variables={
-                "DLFLAG": DL_OVL_FLAGS
-            }
-        )
+        cc_rule = "cc"
+        cc_dlflag = DL_OVL_FLAGS
+    ninjaFile.build(
+        outputs=f"{target_path}.c.s", rule=cc_rule, inputs=f"{target_path}.sjis.i", implicit=f"{target_path}.sjis.i",
+        variables={
+            "DLFLAG": cc_dlflag
+        }
+    )
     
     # Checks:
     # Enables `--expand-div` for `smf_io` or `smf_mid`
     # Assign proper DL flag for the executable or the overlays
     # Assign proper assembler version for the `libkpad` compilation
-    maspxVersion = "2.77"
-    if re.search("(smf_io|smf_mid)", source_path):
-        ninjaFile.build(
-            outputs=f"{target_path}.c.o", rule="maspsx", inputs=f"{target_path}.c.s",
-            variables={
-                "EXPANDIVFLAG": "--expand-div",
-                "DLFLAG": DL_OVL_FLAGS,
-                "MASPSXVER": maspxVersion
-            }
-        )
-    elif re.search("^src.main.*", source_path):
-        ninjaFile.build(
-            outputs=f"{target_path}.c.o", rule="maspsx", inputs=f"{target_path}.c.s",
-            variables={
-                "EXPANDIVFLAG": "",
-                "DLFLAG": DL_EXE_FLAGS,
-                "MASPSXVER": maspxVersion
-            }
-        )
-    elif re.search("^src.bodyprog.libkpad.*", source_path):
-        maspxVersion = "2.67"
-        ninjaFile.build(
-            outputs=f"{target_path}.c.o", rule="maspsx", inputs=f"{target_path}.c.s",
-            variables={
-                "EXPANDIVFLAG": "",
-                "DLFLAG": DL_OVL_FLAGS,
-                "MASPSXVER": maspxVersion
-            }
-        )
-    else:
-        ninjaFile.build(
-            outputs=f"{target_path}.c.o", rule="maspsx", inputs=f"{target_path}.c.s",
-            variables={
-                "EXPANDIVFLAG": "",
-                "DLFLAG": DL_OVL_FLAGS,
-                "MASPSXVER": maspxVersion
-            }
-        )
+    flags = []
+    if 'smf_io' in source_path or 'smf_mid' in source_path: flags.append('--expand-div')
+    if source_path.startswith(tuple(f'src/{name}/' for name in COMMON_TARGETS.values())): flags.append('--use-comm-section')
+    ninjaFile.build(outputs=f'{target_path}.c.o', rule='maspsx', inputs=f'{target_path}.c.s', variables={'MASPSXEXTRA':' '.join(flags), 'DLFLAG':cc_dlflag, 'MASPSXVER':'2.67' if cc_rule=='cc272' else '2.77'})
     
     
     if objdiff_file != None:
@@ -403,7 +361,7 @@ def ninja_write_rules(rulesNinjaName: str, game_version_idx: int):
 
     ninjaRulesFile.rule(
         "maspsx", description="maspsx $in",
-        command=f"{MASPSX} {MASPSX_FLAGS} --aspsx-version=$MASPSXVER $EXPANDIVFLAG {AS_FLAGS} $DLFLAG -o $out $in",
+        command=f"{MASPSX} {MASPSX_FLAGS} --aspsx-version=$MASPSXVER $MASPSXEXTRA {AS_FLAGS} $DLFLAG -o $out $in",
     )
     
     ninjaRulesFile.rule(
@@ -432,10 +390,8 @@ def ninja_write_rules(rulesNinjaName: str, game_version_idx: int):
             command=f"cmd.exe /c {TOOLS_DIR}\\sha256sum.bat $in",
         )
     
-    ninjaRulesFile.rule(
-        "postbuild", description="postbuild script $in",
-        command=f"{POSTBUILD} $in",
-    )
+    ninjaRulesFile.rule('commons',command=f'{PYTHON} tools/psylink_commons.py --yaml $yaml $linker $out $in')
+    ninjaRulesFile.rule('objcopy_postbuild',command=f'{PYTHON} tools/objcopy_and_patch.py {OBJCOPY} $in $out $target')
     
     ninjaRulesFile.rule(
         "objdiff-config", description="objdiff-config",
@@ -444,7 +400,6 @@ def ninja_write_rules(rulesNinjaName: str, game_version_idx: int):
 
 def ninja_build(split_entries, game_version_idx: int, objdiff_mode: bool, skip_checksum: bool, non_matching: bool):
     
-    elfBuildRequirements      = []
     entriesPaths              = []
     
     checksumBuildRequirements = []
@@ -467,7 +422,8 @@ def ninja_build(split_entries, game_version_idx: int, objdiff_mode: bool, skip_c
     
     ninjaFile.include(rulesNinja)
     
-    for split_config in split_entries:        
+    for split_config in split_entries:
+        elfBuildRequirements = []
         for split_entry in split_config.SPLIT_ENTRIES:
             for entry in split_entry:
                 seg = entry.segment
@@ -523,33 +479,29 @@ def ninja_build(split_entries, game_version_idx: int, objdiff_mode: bool, skip_c
                 split_config.SPLIT_BASENAME = f"VIN/{split_config.SPLIT_BASENAME}"
                 output = f"{output}/{split_config.SPLIT_BASENAME}"
         
+        version=GAMEVERSIONS[game_version_idx].GAME_SETUP_INFO.GAME_VERSION_DIR
+        linker=split_config.SPLIT_LINKER
+        common=COMMON_TARGETS.get(split_config.SPLIT_BASENAME)
+        if common:
+            yaml=f'{CONFIG_DIR}/{version}/{common}.yaml'
+            generated=f'{BUILD_DIR}/{version}/linkers/{common}.ld'
+            objects=[p.replace('\\','/') for p in elfBuildRequirements if p.endswith('.c.o')]
+            ninjaFile.build(outputs=generated,rule='commons',inputs=objects,implicit=[linker,yaml,'tools/psylink_commons.py'],variables={'linker':linker,'yaml':yaml})
+            linker=generated
+
         ninjaFile.build(
             outputs=f"{output}.elf",
             rule="elf",
-            inputs=split_config.SPLIT_LINKER,
+            inputs=linker,
             variables={
                 "undef_sym_path": split_config.SPLIT_UNDEF_SYM,
                 "undef_fun_path": split_config.SPLIT_UNDEF_FUN,
             },
             implicit=elfBuildRequirements
         )
-        ninjaFile.build(
-            outputs=output,
-            rule="objcopy",
-            inputs=f"{output}.elf",
-            implicit=f"{output}.elf"
-        )
-        
-        if split_config.SPLIT_BASENAME in TARGETS_POSTBUILD:
-            ninjaFile.build(
-                outputs=f"{output}.fix",
-                rule="postbuild",
-                inputs=output,
-                implicit=output
-            )
-            checksumBuildRequirements.append(f"{output}.fix")
-        else:
-            checksumBuildRequirements.append(output)
+        patched=split_config.SPLIT_BASENAME in PATCHES.get(version,{})
+        ninjaFile.build(outputs=output,rule='objcopy_postbuild' if patched else 'objcopy',inputs=f'{output}.elf',implicit=['tools/postbuild.py'] if patched else [],variables={'target':output} if patched else {})
+        checksumBuildRequirements.append(output)
     
     if objdiff_mode:
         ninjaDiffFile.build(outputs=f"{EXPECTED_DIR}/{GAMEVERSIONS[game_version_idx].GAME_NAME_VERSION}/objdiff.ok", rule="objdiff-config", inputs=f"{OBJDIFF_DIR}/config-retail.yaml",
